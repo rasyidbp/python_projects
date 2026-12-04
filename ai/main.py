@@ -50,7 +50,8 @@ def main():
         print('User prompt:', args.user_prompt)
         print('Prompt tokens:', response.usage.prompt_tokens)
         print('Response tokens:', response.usage.completion_tokens)
-
+        print("Available functions:")
+        print(json.dumps(available_functions, indent=2))
     message = response.choices[0].message
 
     if message.tool_calls:
