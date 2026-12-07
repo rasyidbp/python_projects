@@ -5,8 +5,7 @@ import argparse
 from dotenv import load_dotenv
 from openai import OpenAI, APITimeoutError
 from prompts import system_prompt
-from call_function import available_functions
-
+from call_function import available_functions, call_function
 
 def main():
     print("Hello from python-ai!")
@@ -56,13 +55,16 @@ def main():
 
     if message.tool_calls:
         for tool_call in message.tool_calls:
-            function_args = json.loads(
-                tool_call.function.arguments or "{}"
+            result_message = call_function(
+                tool_call,
+                verbose=args.verbose
             )
 
-            print(
-                f"Calling function: {tool_call.function.name}({function_args})"
-            )
+            if not result_message["content"]:
+                raise Exception("Function call returned an empty result")
+
+            if args.verbose:
+                print(f"-> {result_message['content']}")
     else:
         print(message.content)
 
