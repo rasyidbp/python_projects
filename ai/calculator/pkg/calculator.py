@@ -1,5 +1,4 @@
-# calculator/pkg/calculator.py
-
+import re
 from collections.abc import Callable
 
 
@@ -21,7 +20,7 @@ class Calculator:
     def evaluate(self, expression: str) -> float | None:
         if not expression or expression.isspace():
             return None
-        tokens = expression.strip().split()
+        tokens = re.findall(r'\d+|\+|\-|\*|/', expression.strip())
         return self._evaluate_infix(tokens)
 
     def _evaluate_infix(self, tokens: list[str]) -> float:
