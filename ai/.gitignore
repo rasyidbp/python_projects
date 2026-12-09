@@ -11,3 +11,6 @@ wheels/
 
 #open_router_api
 .env
+
+#checkpoint
+.agent_sessions/
