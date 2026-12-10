@@ -1,27 +1,50 @@
 # calculator/main.py
 
 import sys
-from pkg.calculator import Calculator
+
+from pkg.calculator import Calculator, CalculatorError
 from pkg.render import format_json_output
 
-def main() -> None:
-    calculator = Calculator()
-    if len(sys.argv) <= 1:
-        print('Calculator App')
-        print('Usage: python main.py "<expression>"')
-        print('Example: python main.py "3 + 5"')
-        return
+USAGE = (
+    "Calculator App\n"
+    'Usage: python main.py "<expression>"\n'
+    'Example: python main.py "3 + 5"'
+)
 
-    expression = ''.join(sys.argv[1:])
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point. Returns a process exit code:
+
+    0 = success, 1 = evaluation/rendering error, 2 = usage error.
+    Errors and usage go to stderr, results to stdout.
+    """
+    args = sys.argv[1:] if argv is None else argv
+    if not args:
+        print(USAGE, file=sys.stderr)
+        return 2
+
+    # Join with a space (not '') so `main.py 3 5` stays "3 5" (invalid)
+    # instead of being mangled into "35", and the echoed expression
+    # matches what the user typed.
+    expression = " ".join(args)
+    calculator = Calculator()
     try:
         result = calculator.evaluate(expression)
-        if result is not None:
-            to_print = format_json_output(expression, result)
-            print(to_print)
-        else:
-            print('Error: Expression is empty or contains only whitespace.')
-    except Exception as e:
-        print(f'Error: {e}')
+        if result is None:
+            print(
+                "Error: Expression is empty or contains only whitespace.",
+                file=sys.stderr,
+            )
+            return 1
+        print(format_json_output(expression, result))
+        return 0
+    except CalculatorError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    except (ValueError, TypeError, ZeroDivisionError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
 
-if __name__ == '__main__':
-    main()
+
+if __name__ == "__main__":
+    sys.exit(main())

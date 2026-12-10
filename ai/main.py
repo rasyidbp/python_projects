@@ -1,6 +1,7 @@
 import os
 import time
 import argparse
+import json
 
 from pathlib import Path
 from uuid import uuid4
@@ -12,20 +13,10 @@ from prompts import system_prompt
 from call_function import available_functions, call_function
 from checkpoint import save_checkpoint, load_checkpoint
 
-
-# --------------------------------------------------
-# Configuration
-# --------------------------------------------------
-
 MAX_ITERATIONS = 20
 MODEL = "openrouter/free"
 
 API_TIMEOUT = 60.0
-
-
-# --------------------------------------------------
-# Handoff notes
-# --------------------------------------------------
 
 def generate_handoff_notes(client, messages, iteration):
     """Generate a summary of the current session for future resumption."""
@@ -113,10 +104,204 @@ def write_handoff_file(checkpoint_path, notes):
 
     return notes_path
 
+def validate_tool_call(tool_call):
+    """Ensure a tool call contains valid JSON object arguments."""
 
-# --------------------------------------------------
-# Main application
-# --------------------------------------------------
+    if not isinstance(tool_call, dict):
+        raise ValueError("Tool call must be a dictionary.")
+
+    call_id = tool_call.get("id")
+
+    if not isinstance(call_id, str) or not call_id:
+        raise ValueError("Tool call is missing its ID.")
+
+    function = tool_call.get("function")
+
+    if not isinstance(function, dict):
+        raise ValueError("Tool call is missing its function.")
+
+    name = function.get("name")
+
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Tool call is missing its function name.")
+
+    arguments = function.get("arguments")
+
+    if not isinstance(arguments, str):
+        raise ValueError(
+            f"{name}: arguments must be a JSON string."
+        )
+
+    try:
+        parsed = json.loads(arguments)
+    except json.JSONDecodeError as error:
+        raise ValueError(
+            f"{name}: invalid JSON arguments: {error}"
+        ) from error
+
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"{name}: arguments must be a JSON object."
+        )
+
+
+def validate_messages(messages):
+    """Validate all assistant tool calls before saving or sending."""
+
+    if not isinstance(messages, list):
+        raise ValueError("Conversation history must be a list.")
+
+    for i, message in enumerate(messages):
+
+        if not isinstance(message, dict):
+            raise ValueError(
+                f"Invalid conversation message at index {i}."
+            )
+
+        if message.get("role") != "assistant":
+            continue
+
+        calls = message.get("tool_calls", [])
+
+        if calls is None:
+            continue
+
+        if not isinstance(calls, list):
+            raise ValueError(
+                f"Invalid tool_calls at messages[{i}]."
+            )
+
+        for j, call in enumerate(calls):
+
+            try:
+                validate_tool_call(call)
+
+            except ValueError as error:
+                raise ValueError(
+                    f"Invalid tool call at "
+                    f"messages[{i}].tool_calls[{j}]: {error}"
+                ) from error
+
+
+def repair_malformed_tool_calls(messages):
+    """
+    Remove malformed tool calls and their corresponding tool responses.
+
+    Valid messages and valid tool calls are preserved.
+    """
+
+    repaired_messages = []
+    invalid_call_ids = set()
+    removed_calls = 0
+
+    for i, message in enumerate(messages):
+
+        if not isinstance(message, dict):
+            raise ValueError(
+                f"Invalid checkpoint message at index {i}."
+            )
+
+        if (
+            message.get("role") != "assistant"
+            or "tool_calls" not in message
+        ):
+            repaired_messages.append(message)
+            continue
+
+        calls = message["tool_calls"]
+
+        if not isinstance(calls, list):
+            raise ValueError(
+                f"Invalid tool_calls at messages[{i}]."
+            )
+
+        valid_calls = []
+
+        for j, call in enumerate(calls):
+
+            try:
+                validate_tool_call(call)
+
+            except ValueError as error:
+
+                removed_calls += 1
+
+                call_id = (
+                    call.get("id")
+                    if isinstance(call, dict)
+                    else None
+                )
+
+                if call_id:
+                    invalid_call_ids.add(call_id)
+
+                print(
+                    f"Removing malformed tool call: "
+                    f"messages[{i}].tool_calls[{j}]"
+                )
+                print("Reason:", error)
+
+            else:
+                valid_calls.append(call)
+
+        if len(valid_calls) == len(calls):
+            repaired_messages.append(message)
+
+        elif valid_calls:
+
+            updated_message = message.copy()
+            updated_message["tool_calls"] = valid_calls
+
+            updated_message.pop("reasoning_details", None)
+
+            repaired_messages.append(updated_message)
+
+        else:
+
+            content = message.get("content")
+
+            if isinstance(content, str) and content.strip():
+
+                updated_message = message.copy()
+                updated_message.pop("tool_calls", None)
+                updated_message.pop("reasoning_details", None)
+
+                repaired_messages.append(updated_message)
+
+            else:
+                print(
+                    f"Removing empty assistant message at index {i}."
+                )
+
+    removed_replies = 0
+
+    if invalid_call_ids:
+
+        remaining_messages = []
+
+        for message in repaired_messages:
+
+            if (
+                message.get("role") == "tool"
+                and message.get("tool_call_id") in invalid_call_ids
+            ):
+                removed_replies += 1
+                continue
+
+            remaining_messages.append(message)
+
+        repaired_messages = remaining_messages
+
+    if removed_calls:
+        print("\n========== CHECKPOINT REPAIR ==========")
+        print("Malformed tool calls removed:", removed_calls)
+        print("Corresponding tool responses removed:", removed_replies)
+        print("Messages remaining:", len(repaired_messages))
+        print("=======================================\n")
+
+    validate_messages(repaired_messages)
+
+    return repaired_messages
 
 def main():
 
@@ -162,10 +347,6 @@ def main():
     if args.max_iterations < 1:
         parser.error("--max-iterations must be at least 1.")
 
-    # --------------------------------------------------
-    # API configuration
-    # --------------------------------------------------
-
     api_key = os.environ.get("OPENROUTER_API_KEY")
 
     if not api_key:
@@ -178,10 +359,6 @@ def main():
         max_retries=0,
     )
 
-    # --------------------------------------------------
-    # Initialize or resume session
-    # --------------------------------------------------
-
     if args.resume:
 
         checkpoint_path = args.resume.expanduser().resolve()
@@ -191,7 +368,9 @@ def main():
         except (OSError, ValueError, TypeError) as error:
             parser.error(f"Could not load checkpoint: {error}")
 
-        messages = checkpoint["messages"]
+        messages = repair_malformed_tool_calls(
+            checkpoint["messages"]
+        )
 
         working_directory = (
             args.workdir
@@ -265,14 +444,9 @@ def main():
             / f"session_{uuid4().hex[:12]}.json"
         )
 
-    # Normalize the working directory.
     working_directory = str(
         Path(working_directory).expanduser().resolve()
     )
-
-    # --------------------------------------------------
-    # Checkpoint helper
-    # --------------------------------------------------
 
     def persist(status, notes=None):
 
@@ -280,6 +454,9 @@ def main():
 
         if notes is not None:
             checkpoint_notes = notes
+
+        # Never save malformed conversation history.
+        validate_messages(messages)
 
         save_checkpoint(
             path=checkpoint_path,
@@ -292,12 +469,7 @@ def main():
             status=status,
         )
 
-    # Save the initial or restored state before contacting the API.
     persist("running")
-
-    # --------------------------------------------------
-    # Display configuration
-    # --------------------------------------------------
 
     if args.verbose:
         print("\n========== AGENT CONFIGURATION ==========")
@@ -309,10 +481,6 @@ def main():
         print("Checkpoint:", checkpoint_path)
         print("=========================================\n")
 
-    # --------------------------------------------------
-    # Agent feedback loop
-    # --------------------------------------------------
-
     for session_iteration in range(1, args.max_iterations + 1):
 
         print(
@@ -320,18 +488,15 @@ def main():
             flush=True,
         )
 
-        # Save before making an API request.
         persist("running")
-
-        # --------------------------------------------------
-        # Request model response
-        # --------------------------------------------------
 
         try:
 
             print("Waiting for model response...", flush=True)
 
             start_time = time.monotonic()
+
+            validate_messages(messages)
 
             response = client.chat.completions.create(
                 model=MODEL,
@@ -411,10 +576,6 @@ def main():
 
             return 1
 
-        # --------------------------------------------------
-        # Process response
-        # --------------------------------------------------
-
         if response.usage:
 
             total_prompt_tokens += response.usage.prompt_tokens
@@ -448,20 +609,41 @@ def main():
 
         total_iterations += 1
 
-        # Preserve the assistant response.
-        messages.append(
-            message.model_dump(exclude_none=True)
-        )
+        assistant_message = message.model_dump(exclude_none=True)
+
+        try:
+            validate_messages([assistant_message])
+
+        except ValueError as error:
+
+            checkpoint_notes = (
+                "The model returned a malformed tool call.\n\n"
+                "The invalid response was discarded.\n"
+                "The previous valid conversation history was preserved.\n\n"
+                f"Reason: {error}"
+            )
+
+            persist("paused", checkpoint_notes)
+
+            notes_path = write_handoff_file(
+                checkpoint_path,
+                checkpoint_notes,
+            )
+
+            print("\nAgent paused because the model returned an invalid tool call.")
+            print("Reason:", error)
+            print("Checkpoint:", checkpoint_path)
+            print("Handoff notes:", notes_path)
+
+            return 1
+
+        messages.append(assistant_message)
 
         if args.verbose:
             print("Finish reason:", choice.finish_reason)
 
             if message.tool_calls:
                 print("Requested tools:", len(message.tool_calls))
-
-        # --------------------------------------------------
-        # Execute requested tools
-        # --------------------------------------------------
 
         if message.tool_calls:
 
@@ -490,16 +672,12 @@ def main():
 
             except KeyboardInterrupt:
 
-                # Some tools may have finished before interruption.
-                # Identify their responses to avoid duplicating them.
                 completed_tool_ids = {
                     item.get("tool_call_id")
                     for item in messages
                     if item.get("role") == "tool"
                 }
 
-                # Every assistant tool call needs a corresponding
-                # tool response before the conversation can be resumed.
                 for pending_tool in message.tool_calls:
 
                     tool_id = pending_tool.id
@@ -536,15 +714,9 @@ def main():
 
                 return 130
 
-            # Save after the complete tool-response round.
             persist("running")
 
-            # Continue the agent loop.
             continue
-
-        # --------------------------------------------------
-        # No tool calls: check final response
-        # --------------------------------------------------
 
         final_content = message.content or ""
 
@@ -570,15 +742,10 @@ def main():
 
             return 1
 
-        # --------------------------------------------------
-        # Task completed
-        # --------------------------------------------------
-
         print("\n========== FINAL RESPONSE ==========")
         print(final_content)
         print("====================================")
 
-        # Remove temporary recovery files after successful completion.
         checkpoint_path.unlink(missing_ok=True)
 
         notes_path = checkpoint_path.with_suffix(".md")
@@ -598,10 +765,6 @@ def main():
 
         return 0
 
-    # --------------------------------------------------
-    # Maximum iterations reached: pause safely
-    # --------------------------------------------------
-
     fallback_notes = (
         "The agent reached its iteration limit.\n\n"
         "The complete conversation history is available "
@@ -610,8 +773,6 @@ def main():
         "before continuing."
     )
 
-    # Save first. This protects the session if summary generation
-    # fails or is manually interrupted.
     persist("paused", fallback_notes)
 
     write_handoff_file(
@@ -641,15 +802,10 @@ def main():
 
     except KeyboardInterrupt:
 
-        # The fallback checkpoint and Markdown file already exist.
         print("\nHandoff generation interrupted.")
         print("Fallback checkpoint preserved:", checkpoint_path)
 
         return 130
-
-    # --------------------------------------------------
-    # Display pause information
-    # --------------------------------------------------
 
     print("\n========== AGENT PAUSED ==========")
     print("Iteration limit:", args.max_iterations)
