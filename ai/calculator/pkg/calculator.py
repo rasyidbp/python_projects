@@ -19,7 +19,7 @@ class DivisionByZeroError(CalculatorError, ZeroDivisionError):
     """
 
 
-_NUMBER_RE = re.compile(r"\d+(?:\.\d*)?|\.\d+")
+_NUMBER_RE = re.compile(r"\d+(?:\.\d*)?|\.\d+", re.ASCII)
 _OPERATOR_CHARS = "+-*/()"
 
 

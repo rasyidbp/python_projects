@@ -26,9 +26,9 @@ def main(argv: list[str] | None = None) -> int:
     # Join with a space (not '') so `main.py 3 5` stays "3 5" (invalid)
     # instead of being mangled into "35", and the echoed expression
     # matches what the user typed.
-    expression = " ".join(args)
     calculator = Calculator()
     try:
+        expression = " ".join(args)
         result = calculator.evaluate(expression)
         if result is None:
             print(

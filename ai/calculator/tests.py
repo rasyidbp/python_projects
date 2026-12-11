@@ -128,6 +128,10 @@ class TestCalculator(unittest.TestCase):
         with self.assertRaises(CalculatorError):
             self.calculator.evaluate("$")
 
+    def test_non_ascii_digit_rejected(self) -> None:
+        with self.assertRaises(CalculatorError):
+            self.calculator.evaluate("\u0663")
+
     # --- malformed expressions ---
     def test_trailing_operator(self) -> None:
         with self.assertRaises(ValueError):
@@ -244,6 +248,12 @@ class TestMain(unittest.TestCase):
         code, out, err = self.run_main(["10 / 0"])
         self.assertEqual(code, 1)
         self.assertIn("Division by zero", err)
+        self.assertEqual(out, "")
+
+    def test_non_string_argv_error(self) -> None:
+        code, out, err = self.run_main([3, 5])
+        self.assertEqual(code, 1)
+        self.assertIn("Error:", err)
         self.assertEqual(out, "")
 
 

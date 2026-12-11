@@ -1,7 +1,6 @@
 import os
 import time
 import argparse
-import json
 
 from pathlib import Path
 from uuid import uuid4
@@ -11,297 +10,18 @@ from openai import OpenAI, APIError
 
 from prompts import system_prompt
 from call_function import available_functions, call_function
-from checkpoint import save_checkpoint, load_checkpoint
+from checkpoint import (
+    load_checkpoint,
+    repair_malformed_tool_calls,
+    save_checkpoint,
+    validate_messages,
+)
+from handoff import generate_handoff_notes, write_handoff_file
 
 MAX_ITERATIONS = 20
 MODEL = "openrouter/free"
 
 API_TIMEOUT = 60.0
-
-def generate_handoff_notes(client, messages, iteration):
-    """Generate a summary of the current session for future resumption."""
-
-    prompt = {
-        "role": "user",
-        "content": f"""
-The agent is pausing because it reached its iteration limit
-of {iteration} iterations in this session.
-
-Create handoff notes for the next execution session.
-
-Include:
-
-1. Original task.
-2. Work confirmed as completed.
-3. Files modified.
-4. Commands and tests executed, with actual results.
-5. Remaining tasks.
-6. Last known state.
-7. Recommended next actions.
-8. Known errors or blockers.
-
-Important instructions:
-
-- Do not claim something was completed without evidence.
-- Do not invent test results.
-- Do not call tools.
-- Do not modify files.
-- Be concise but preserve important technical details.
-"""
-    }
-
-    try:
-        print("\nGenerating handoff notes...", flush=True)
-
-        response = client.chat.completions.create(
-            model=MODEL,
-            messages=messages + [prompt],
-            temperature=0,
-        )
-
-        if not response.choices:
-            raise RuntimeError("No summary response received.")
-
-        notes = response.choices[0].message.content
-
-        if not notes:
-            raise RuntimeError("The model returned empty handoff notes.")
-
-        usage = response.usage
-
-        prompt_tokens = usage.prompt_tokens if usage else 0
-        completion_tokens = usage.completion_tokens if usage else 0
-
-        return notes, prompt_tokens, completion_tokens
-
-    except Exception as error:
-        return (
-            "Automatic handoff summary could not be generated.\n\n"
-            f"Reason: {type(error).__name__}: {error}\n\n"
-            "The complete conversation history is preserved in the "
-            "checkpoint. Resume using that history.",
-            0,
-            0,
-        )
-
-
-def write_handoff_file(checkpoint_path, notes):
-    """Write handoff notes beside the checkpoint."""
-
-    notes_path = checkpoint_path.with_suffix(".md")
-
-    notes_path.parent.mkdir(parents=True, exist_ok=True)
-
-    notes_path.write_text(
-        "# Agent Handoff Notes\n\n" + notes + "\n",
-        encoding="utf-8",
-    )
-
-    try:
-        notes_path.chmod(0o600)
-    except OSError:
-        pass
-
-    return notes_path
-
-def validate_tool_call(tool_call):
-    """Ensure a tool call contains valid JSON object arguments."""
-
-    if not isinstance(tool_call, dict):
-        raise ValueError("Tool call must be a dictionary.")
-
-    call_id = tool_call.get("id")
-
-    if not isinstance(call_id, str) or not call_id:
-        raise ValueError("Tool call is missing its ID.")
-
-    function = tool_call.get("function")
-
-    if not isinstance(function, dict):
-        raise ValueError("Tool call is missing its function.")
-
-    name = function.get("name")
-
-    if not isinstance(name, str) or not name.strip():
-        raise ValueError("Tool call is missing its function name.")
-
-    arguments = function.get("arguments")
-
-    if not isinstance(arguments, str):
-        raise ValueError(
-            f"{name}: arguments must be a JSON string."
-        )
-
-    try:
-        parsed = json.loads(arguments)
-    except json.JSONDecodeError as error:
-        raise ValueError(
-            f"{name}: invalid JSON arguments: {error}"
-        ) from error
-
-    if not isinstance(parsed, dict):
-        raise ValueError(
-            f"{name}: arguments must be a JSON object."
-        )
-
-
-def validate_messages(messages):
-    """Validate all assistant tool calls before saving or sending."""
-
-    if not isinstance(messages, list):
-        raise ValueError("Conversation history must be a list.")
-
-    for i, message in enumerate(messages):
-
-        if not isinstance(message, dict):
-            raise ValueError(
-                f"Invalid conversation message at index {i}."
-            )
-
-        if message.get("role") != "assistant":
-            continue
-
-        calls = message.get("tool_calls", [])
-
-        if calls is None:
-            continue
-
-        if not isinstance(calls, list):
-            raise ValueError(
-                f"Invalid tool_calls at messages[{i}]."
-            )
-
-        for j, call in enumerate(calls):
-
-            try:
-                validate_tool_call(call)
-
-            except ValueError as error:
-                raise ValueError(
-                    f"Invalid tool call at "
-                    f"messages[{i}].tool_calls[{j}]: {error}"
-                ) from error
-
-
-def repair_malformed_tool_calls(messages):
-    """
-    Remove malformed tool calls and their corresponding tool responses.
-
-    Valid messages and valid tool calls are preserved.
-    """
-
-    repaired_messages = []
-    invalid_call_ids = set()
-    removed_calls = 0
-
-    for i, message in enumerate(messages):
-
-        if not isinstance(message, dict):
-            raise ValueError(
-                f"Invalid checkpoint message at index {i}."
-            )
-
-        if (
-            message.get("role") != "assistant"
-            or "tool_calls" not in message
-        ):
-            repaired_messages.append(message)
-            continue
-
-        calls = message["tool_calls"]
-
-        if not isinstance(calls, list):
-            raise ValueError(
-                f"Invalid tool_calls at messages[{i}]."
-            )
-
-        valid_calls = []
-
-        for j, call in enumerate(calls):
-
-            try:
-                validate_tool_call(call)
-
-            except ValueError as error:
-
-                removed_calls += 1
-
-                call_id = (
-                    call.get("id")
-                    if isinstance(call, dict)
-                    else None
-                )
-
-                if call_id:
-                    invalid_call_ids.add(call_id)
-
-                print(
-                    f"Removing malformed tool call: "
-                    f"messages[{i}].tool_calls[{j}]"
-                )
-                print("Reason:", error)
-
-            else:
-                valid_calls.append(call)
-
-        if len(valid_calls) == len(calls):
-            repaired_messages.append(message)
-
-        elif valid_calls:
-
-            updated_message = message.copy()
-            updated_message["tool_calls"] = valid_calls
-
-            updated_message.pop("reasoning_details", None)
-
-            repaired_messages.append(updated_message)
-
-        else:
-
-            content = message.get("content")
-
-            if isinstance(content, str) and content.strip():
-
-                updated_message = message.copy()
-                updated_message.pop("tool_calls", None)
-                updated_message.pop("reasoning_details", None)
-
-                repaired_messages.append(updated_message)
-
-            else:
-                print(
-                    f"Removing empty assistant message at index {i}."
-                )
-
-    removed_replies = 0
-
-    if invalid_call_ids:
-
-        remaining_messages = []
-
-        for message in repaired_messages:
-
-            if (
-                message.get("role") == "tool"
-                and message.get("tool_call_id") in invalid_call_ids
-            ):
-                removed_replies += 1
-                continue
-
-            remaining_messages.append(message)
-
-        repaired_messages = remaining_messages
-
-    if removed_calls:
-        print("\n========== CHECKPOINT REPAIR ==========")
-        print("Malformed tool calls removed:", removed_calls)
-        print("Corresponding tool responses removed:", removed_replies)
-        print("Messages remaining:", len(repaired_messages))
-        print("=======================================\n")
-
-    validate_messages(repaired_messages)
-
-    return repaired_messages
 
 def main():
 
@@ -787,6 +507,7 @@ def main():
                 client,
                 messages,
                 args.max_iterations,
+                model=MODEL,
             )
         )
 
